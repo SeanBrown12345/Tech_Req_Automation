@@ -16,6 +16,21 @@ _LIST_ITEM = re.compile(r"^\(?[a-z0-9]{1,2}[).]\s", re.IGNORECASE)
 _LEAD_IN = re.compile(r"(:\s*$|all that apply|the following\s*$)", re.IGNORECASE)
 # Hierarchical IDs: "4.1" -> "4", "5.1a" -> "5.1", "10.2d" -> "10.2".
 _CHILD_ID = re.compile(r"^(?P<parent>.+?)(\.\d+|[a-z])$", re.IGNORECASE)
+# A full requirement sentence, as opposed to a list item ("Department;", "Severity Level 1, ...").
+_STANDALONE = re.compile(r"^(the\s+)?(system|solution|software|application|vendor|respondent|contractor|"
+                         r"proposed\s+\w+|county|city|utility|client)\s+(has|have|is|are|will|shall|must|should|"
+                         r"can|provides?|allows?|supports?|includes?)\b", re.IGNORECASE)
+# A requirement number ("GT.12", "4.1", "864"), as opposed to a heading typed into the ID column.
+_ID_LIKE = re.compile(r"^\S*\d\S*$")
+# Words in a section title ("Document Management", "Logged-In Account Management Functionality");
+# a non-requirement row longer than this is a lead-in sentence, not a title.
+_HEADING_MAX_WORDS = 8
+
+
+def _is_lead_in_row(text: str) -> bool:
+    """Whether text on a row with no requirement is a lead-in ("The system has the ability to provide
+    security at the following levels:") rather than a section title ("Document Management")."""
+    return bool(_LEAD_IN.search(text) or _STANDALONE.match(text) or len(text.split()) > _HEADING_MAX_WORDS)
 
 
 def clean(value) -> str | None:
@@ -90,6 +105,11 @@ def _evaluate(sheet: SheetProfile, row: tuple, header: tuple, report: SheetRepor
 def iter_requirements(rows, first_row: int, cols: dict[str, int], header_requirement: str | None):
     """Yield (row_num, row, req_id, requirement, section, parent_text) for each requirement row.
 
+    Rows with nothing in the requirement column are never yielded. They are either a section
+    heading ("Document Management") or a lead-in sentence written outside the requirement column
+    ("The system has the ability to provide security at the following levels:", merged across the
+    ID and requirement cells); a lead-in becomes the parent of the list items below it.
+
     Tracks the context a row only makes sense in: the current section heading, and the parent
     requirement for list children ("a) Land" under "...the following categories of assets:",
     "5.1a" under "5.1").
@@ -101,17 +121,23 @@ def iter_requirements(rows, first_row: int, cols: dict[str, int], header_require
     section = None
     text_by_id: dict[str, str] = {}  # req_id -> requirement text, for hierarchical parents
     lead_in: str | None = None
+    lead_in_row = False  # the lead-in is its own row (not a requirement), so every list item belongs to it
 
     for row_num, row in enumerate(rows, start=first_row):
         requirement = cell(row, "requirement")
         req_id = cell(row, "req_id")
 
         if not requirement:
-            # Heading row ("INTEGRATION & DATA MANAGEMENT", "SaaS 2.0 | Security | - | -").
             texts = [t for t in (clean(v) for v in row) if t]
-            if texts:
+            if not texts or (req_id and _ID_LIKE.match(req_id)):  # blank, or a numbered row left empty
+                continue
+            lead =next((t for t in texts if _is_lead_in_row(t)), None)
+            if lead:
+                lead_in, lead_in_row = lead, True
+            else:
+                # Heading row ("INTEGRATION & DATA MANAGEMENT", "SaaS 2.0 | Security | - | -").
                 section = max(texts, key=len)
-                lead_in = None
+                lead_in, lead_in_row = None, False
             continue
         if requirement == header_requirement:  # header repeated mid-sheet
             continue
@@ -123,12 +149,14 @@ def iter_requirements(rows, first_row: int, cols: dict[str, int], header_require
         m = _CHILD_ID.match(req_id or "")
         if m and m.group("parent") in text_by_id:
             parent = text_by_id[m.group("parent")]
-        elif lead_in and (_LIST_ITEM.match(requirement) or len(requirement.split()) <= 6):
+        elif lead_in and lead_in_row and not _STANDALONE.match(requirement):
+            parent = lead_in
+        elif lead_in and not lead_in_row and (_LIST_ITEM.match(requirement) or len(requirement.split()) <= 6):
             parent = lead_in
         else:
-            lead_in = None
-        if _LEAD_IN.search(requirement):
-            lead_in = requirement
+            lead_in, lead_in_row = None, False
+        if _LEAD_IN.search(requirement) and not (lead_in_row and parent == lead_in):  # "Customer Name:" is an item
+            lead_in, lead_in_row = requirement, False
 
         yield row_num, row, req_id, requirement, section, parent
 
